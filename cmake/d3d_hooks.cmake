@@ -108,4 +108,6 @@ if(TARGET topspin4_Swing_DLL)
     target_sources(topspin4_Swing_DLL PRIVATE src/load_flash_hooks.cpp)
     # 60 fps cutaways (src/cutaway_rate.h).
     target_sources(topspin4_Swing_DLL PRIVATE src/cutaway_rate_hooks.cpp)
+    # Native memcpy/memset hooks for Swing_DLL CRT (src/crt_mem_hooks.cpp).
+    target_sources(topspin4_Swing_DLL PRIVATE src/crt_mem_hooks.cpp)
 endif()

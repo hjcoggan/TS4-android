@@ -4,6 +4,7 @@
 #include "native/texture_formats.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -129,6 +130,13 @@ struct Texture {
     DescriptorHeap heap;
     uint32_t index;
   };
+  struct InlineView {
+    uint32_t key = UINT32_MAX;
+    View view = {};
+  };
+  static constexpr uint32_t kInlineViewCount = 4;
+  std::array<InlineView, kInlineViewCount> inline_views;
+  uint32_t inline_view_count = 0;
   std::unordered_map<uint32_t, View> views;
   uint64_t content_hash = 0;
   // Guest memory the upload read: base level and mips (physical, bytes).
@@ -184,6 +192,15 @@ struct State {
   std::atomic<uint64_t> read_ns{0};
   std::atomic<uint64_t> watch_ns{0};  // of which write-protecting pages
   std::atomic<uint64_t> hash_ns{0};   // of which hashing guest data
+  // Per-frame direct-mapped cache of fully-resident Bind() results keyed by raw FetchConstant.
+  struct BindCacheEntry {
+    uint64_t epoch = 0;
+    FetchConstant raw = {};
+    Binding binding = {};
+  };
+  static constexpr size_t kBindCacheSize = 1024;
+  std::array<BindCacheEntry, kBindCacheSize> bind_cache;
+  uint64_t bind_cache_epoch = 1;
   // Worker threads and their queue.
   std::mutex mutex;
   std::condition_variable_any work_ready;
@@ -206,20 +223,31 @@ constexpr uint64_t kDynamicFrames = 600;
 constexpr uint32_t kScreenImageWidth = 1280;
 constexpr uint32_t kScreenImageHeight = 720;
 
-// Destroys the texture's image, memory and views once frames in flight are
-// done with them, and frees its bindless slots.
-void RetireTexture(Texture& texture) {
-  Retired retired;
-  retired.image = texture.image;
-  retired.memory = texture.memory;
+void ClearTextureViews(Texture& texture, Retired& retired) {
+  for (uint32_t i = 0; i < texture.inline_view_count; ++i) {
+    const Texture::View& view = texture.inline_views[i].view;
+    retired.views.push_back(view.view);
+    retired.descriptors.emplace_back(view.heap, view.index);
+  }
+  texture.inline_view_count = 0;
   for (const auto& [swizzle, view] : texture.views) {
     retired.views.push_back(view.view);
     retired.descriptors.emplace_back(view.heap, view.index);
   }
+  texture.views.clear();
+}
+
+// Destroys the texture's image, memory and views once frames in flight are
+// done with them, and frees its bindless slots.
+void RetireTexture(Texture& texture) {
+  ++g.bind_cache_epoch;
+  Retired retired;
+  retired.image = texture.image;
+  retired.memory = texture.memory;
+  ClearTextureViews(texture, retired);
   Retire(std::move(retired));
   texture.image = VK_NULL_HANDLE;
   texture.memory = VK_NULL_HANDLE;
-  texture.views.clear();
 }
 
 bool CreateImage(Texture& texture, VkImageType type, VkFormat format, uint32_t width,
@@ -279,9 +307,16 @@ uint32_t ViewIndex(Texture& texture, uint32_t swizzle, DescriptorHeap heap,
                    VkImageViewType view_type, bool gamma = false) {
   gamma = gamma && GammaFormat(texture.format) != VK_FORMAT_UNDEFINED;
   const uint32_t view_key = swizzle | uint32_t(gamma) << 12;
-  const auto it = texture.views.find(view_key);
-  if (it != texture.views.end()) {
-    return it->second.index;
+  for (uint32_t i = 0; i < texture.inline_view_count; ++i) {
+    if (texture.inline_views[i].key == view_key) {
+      return texture.inline_views[i].view.index;
+    }
+  }
+  if (!texture.views.empty()) {
+    const auto it = texture.views.find(view_key);
+    if (it != texture.views.end()) {
+      return it->second.index;
+    }
   }
   VkImageViewCreateInfo view_info = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
   view_info.image = texture.image;
@@ -303,7 +338,12 @@ uint32_t ViewIndex(Texture& texture, uint32_t swizzle, DescriptorHeap heap,
   if (index) {
     WriteImageDescriptor(heap, index, view);
   }
-  texture.views.emplace(view_key, Texture::View{view, heap, index});
+  const Texture::View stored{view, heap, index};
+  if (texture.inline_view_count < Texture::kInlineViewCount) {
+    texture.inline_views[texture.inline_view_count++] = {view_key, stored};
+  } else {
+    texture.views.emplace(view_key, stored);
+  }
   return index;
 }
 
@@ -752,9 +792,25 @@ bool Initialize(uint32_t scale, ColourMode colour, const image_quality::Plan& pl
   return true;
 }
 
+inline uint32_t HashFetchConstant(const FetchConstant& raw) noexcept {
+  uint32_t h = raw.dwords[0] * 0x9E3779B1u;
+  h ^= raw.dwords[1] * 0x85EBCA77u;
+  h ^= raw.dwords[2] * 0xC2B2AE3Du;
+  h ^= raw.dwords[3] * 0x27D4EB2Fu;
+  h ^= raw.dwords[4] * 0x165667B1u;
+  h ^= raw.dwords[5] * 0x9E3779B9u;
+  return h ^ (h >> 16);
+}
+
 Binding Bind(const FetchConstant& raw, VkCommandBuffer upload_cb, uint64_t frame, bool wait) {
   if (!g.defaults_ready) {
     PrepareDefaults(upload_cb);
+  }
+  const size_t cache_idx = HashFetchConstant(raw) & (State::kBindCacheSize - 1);
+  State::BindCacheEntry& cache_entry = g.bind_cache[cache_idx];
+  if (cache_entry.epoch == g.bind_cache_epoch &&
+      std::memcmp(cache_entry.raw.dwords, raw.dwords, sizeof(raw.dwords)) == 0) {
+    return cache_entry.binding;
   }
   GuestTexture t;
   t.fetch = Decode(raw);
@@ -800,6 +856,11 @@ Binding Bind(const FetchConstant& raw, VkCommandBuffer upload_cb, uint64_t frame
           image_quality::TextureOffsetScale(resolved->second->scale, true);
       binding.texture_index = FetchViewIndex(*resolved->second, swizzle, kHeapTexture2D,
                                              VK_IMAGE_VIEW_TYPE_2D, raw, offset_scale);
+      if (binding.supported) {
+        cache_entry.epoch = g.bind_cache_epoch;
+        cache_entry.raw = raw;
+        cache_entry.binding = binding;
+      }
       return binding;
     }
   }
@@ -859,54 +920,56 @@ Binding Bind(const FetchConstant& raw, VkCommandBuffer upload_cb, uint64_t frame
   wait = wait || (!texture.uploaded &&
                   ((t.width == kScreenImageWidth && t.height == kScreenImageHeight) ||
                    fetch.format == xenos::TextureFormat::k_8));
-  const auto start = std::chrono::steady_clock::now();
-  FinishJob(texture, upload_cb, wait);
-  if (texture.checked_frame != frame && !texture.job) {
-    texture.checked_frame = frame;
-    const bool watch =
-        REXCVAR_GET(ts4_native_texture_write_watch) && frame >= texture.dynamic_until;
-    const bool clean =
-        watch && texture.uploaded && !texture.upload_failed &&
-        (!texture.base_range[1] ||
-         !write_watch::IsDirty(texture.base_range[0], texture.base_range[1],
-                               texture.watch_token)) &&
-        (!texture.mips_range[1] ||
-         !write_watch::IsDirty(texture.mips_range[0], texture.mips_range[1],
-                               texture.watch_token));
-    if (!clean) {
-      if (watch && texture.uploaded) {
-        texture.dirty_streak = texture.dirty_frame + 1 == frame ? texture.dirty_streak + 1 : 1;
-        texture.dirty_frame = frame;
-        if (texture.dirty_streak >= kDynamicStreak) {
-          texture.dynamic_until = frame + kDynamicFrames;
-          texture.dirty_streak = 0;
+  if (texture.job || texture.checked_frame != frame) {
+    const auto start = std::chrono::steady_clock::now();
+    FinishJob(texture, upload_cb, wait);
+    if (texture.checked_frame != frame && !texture.job) {
+      texture.checked_frame = frame;
+      const bool watch =
+          REXCVAR_GET(ts4_native_texture_write_watch) && frame >= texture.dynamic_until;
+      const bool clean =
+          watch && texture.uploaded && !texture.upload_failed &&
+          (!texture.base_range[1] ||
+           !write_watch::IsDirty(texture.base_range[0], texture.base_range[1],
+                                 texture.watch_token)) &&
+          (!texture.mips_range[1] ||
+           !write_watch::IsDirty(texture.mips_range[0], texture.mips_range[1],
+                                 texture.watch_token));
+      if (!clean) {
+        if (watch && texture.uploaded) {
+          texture.dirty_streak = texture.dirty_frame + 1 == frame ? texture.dirty_streak + 1 : 1;
+          texture.dirty_frame = frame;
+          if (texture.dirty_streak >= kDynamicStreak) {
+            texture.dynamic_until = frame + kDynamicFrames;
+            texture.dirty_streak = 0;
+          }
+        }
+        auto job = std::make_shared<TextureJob>();
+        job->t = t;
+        job->cube = cube;
+        job->create_image = !texture.image;
+        job->watch = watch && frame >= texture.dynamic_until;
+        job->had_upload = texture.uploaded;
+        job->previous_hash = texture.content_hash;
+        texture.job = job;
+        // Content that changed after the first upload is read before the draw, as Classic does: on
+        // the workers the draw sampled the old content for a frame or more. The replay wipe's movie
+        // rewrites its planes every other frame, so its pictures came late, held 1 to 4 frames, and
+        // mixed planes of different movie frames (docs/research/movie-cadence.md).
+        if (wait || texture.uploaded || !REXCVAR_GET(ts4_native_async_textures) ||
+            g.workers.empty()) {
+          ReadTexture(*job);
+          job->done = true;
+          FinishJob(texture, upload_cb, true);
+        } else {
+          std::lock_guard lock(g.mutex);
+          g.queue.push_back(std::move(job));
+          g.work_ready.notify_one();
         }
       }
-      auto job = std::make_shared<TextureJob>();
-      job->t = t;
-      job->cube = cube;
-      job->create_image = !texture.image;
-      job->watch = watch && frame >= texture.dynamic_until;
-      job->had_upload = texture.uploaded;
-      job->previous_hash = texture.content_hash;
-      texture.job = job;
-      // Content that changed after the first upload is read before the draw, as Classic does: on
-      // the workers the draw sampled the old content for a frame or more. The replay wipe's movie
-      // rewrites its planes every other frame, so its pictures came late, held 1 to 4 frames, and
-      // mixed planes of different movie frames (docs/research/movie-cadence.md).
-      if (wait || texture.uploaded || !REXCVAR_GET(ts4_native_async_textures) ||
-          g.workers.empty()) {
-        ReadTexture(*job);
-        job->done = true;
-        FinishJob(texture, upload_cb, true);
-      } else {
-        std::lock_guard lock(g.mutex);
-        g.queue.push_back(std::move(job));
-        g.work_ready.notify_one();
-      }
     }
+    g.upload_ns += NsSince(start);
   }
-  g.upload_ns += NsSince(start);
   if (!texture.image) {
     if (!texture.job) {
       g.textures.erase(key);  // the image could not be created; try again later
@@ -948,6 +1011,11 @@ Binding Bind(const FetchConstant& raw, VkCommandBuffer upload_cb, uint64_t frame
   binding.texture_index =
       cube ? FetchViewIndex(texture, swizzle, kHeapTextureCube, VK_IMAGE_VIEW_TYPE_CUBE, raw)
            : FetchViewIndex(texture, swizzle, kHeapTexture2D, VK_IMAGE_VIEW_TYPE_2D, raw);
+  if (binding.supported && !texture.job) {
+    cache_entry.epoch = g.bind_cache_epoch;
+    cache_entry.raw = raw;
+    cache_entry.binding = binding;
+  }
   return binding;
 }
 
@@ -981,6 +1049,7 @@ ResolveTarget GetResolveTarget(const FetchConstant& raw, bool red_blue_swapped,
     slot.reset();
   }
   if (!slot) {
+    ++g.bind_cache_epoch;
     slot = std::make_unique<Texture>();
     slot->is_resolve_target = true;
     slot->scale = scale;
@@ -993,14 +1062,11 @@ ResolveTarget GetResolveTarget(const FetchConstant& raw, bool red_blue_swapped,
     }
   }
   if (slot->red_blue_swapped != red_blue_swapped) {
+    ++g.bind_cache_epoch;
     slot->red_blue_swapped = red_blue_swapped;
     Retired retired;
-    for (const auto& [swizzle, view] : slot->views) {
-      retired.views.push_back(view.view);
-      retired.descriptors.emplace_back(view.heap, view.index);
-    }
+    ClearTextureViews(*slot, retired);
     Retire(std::move(retired));
-    slot->views.clear();
   }
   return {slot->image, slot->format, slot->width, slot->height, &slot->layout, scale,
           slot->levels};
@@ -1130,6 +1196,7 @@ void Shutdown() {
 }
 
 void BeginFrame(uint64_t frame, const image_quality::Plan& plan) {
+  ++g.bind_cache_epoch;
   if (!rex::cvar::HasNonDefaultValue("ts4_native_lod_bias")) {
     if (plan.lod_bias != g.lod_bias) {
       REXLOG_INFO("image quality: texture sharpness bias {} -> {} at frame {}", g.lod_bias,

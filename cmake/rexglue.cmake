@@ -47,8 +47,8 @@ endif()
 # feature set (dot-product) is safe on this SoC and costs nothing but build time. These come after
 # the configuration's -O2, so they win.
 list(APPEND REXGLUE_RECOMP_OPTIONS
-    $<$<AND:$<PLATFORM_ID:Android>,$<CXX_COMPILER_ID:Clang>>:-O3>
-    $<$<AND:$<PLATFORM_ID:Android>,$<CXX_COMPILER_ID:Clang>>:-march=armv8.2-a+dotprod>)
+    $<$<AND:$<OR:$<PLATFORM_ID:Android>,$<PLATFORM_ID:Linux>>,$<STREQUAL:${CMAKE_SYSTEM_PROCESSOR},aarch64>,$<CXX_COMPILER_ID:Clang>>:-O3>
+    $<$<AND:$<OR:$<PLATFORM_ID:Android>,$<PLATFORM_ID:Linux>>,$<STREQUAL:${CMAKE_SYSTEM_PROCESSOR},aarch64>,$<CXX_COMPILER_ID:Clang>>:-march=armv8.2-a+dotprod>)
 
 # Profile-guided optimisation for the recompiled guest code (TS4_PGO=generate then =use).
 # The XUI/Flash menu load is ~86 s of guest CPU and the doubles hitches are guest CPU too, so
