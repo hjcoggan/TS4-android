@@ -40,6 +40,11 @@ class PageStamps {
  public:
   static constexpr uint32_t kPageShift = 12;
   static constexpr uint32_t kPages = 0x20000000u >> kPageShift;  // 512 MB
+  // Summary of the latest write in a group of pages, so a long range with no
+  // writes after its watch token is rejected without touching every page.
+  static constexpr uint32_t kChunkShift = 5;
+  static constexpr uint32_t kChunkPages = uint32_t(1) << kChunkShift;
+  static constexpr uint32_t kChunks = kPages >> kChunkShift;
 
   // Written by guest threads (Stamp) and the render thread.
   void Stamp(uint32_t address, uint32_t length, uint32_t epoch);
@@ -47,6 +52,7 @@ class PageStamps {
 
  private:
   uint32_t stamps_[kPages] = {};
+  uint32_t chunk_stamps_[kChunks] = {};
 };
 
 }  // namespace topspin4::native::write_watch

@@ -153,6 +153,36 @@ struct State {
   uint64_t wait_ns = 0;
 } g;
 
+std::atomic<uint64_t> g_optimized_epoch{1};
+
+// Render-thread cache of recent pipeline lookups: avoids hashing, locking and
+// mutating the "met" set on every draw for a pipeline already found. Entries
+// stay valid while no optimized pipeline swaps in.
+struct PipelineLookupEntry {
+  PipelineKey key;
+  VkPipeline pipeline = VK_NULL_HANDLE;
+  uint64_t epoch = 0;
+  bool dynamic = false;
+  bool valid = false;
+};
+constexpr uint32_t kPipelineLookupSlots = 256;
+struct PipelineLookupCache {
+  PipelineLookupEntry entries[kPipelineLookupSlots];
+};
+PipelineLookupCache& ThreadLookupCache() {
+  thread_local PipelineLookupCache cache;
+  return cache;
+}
+uint32_t LookupSlot(const PipelineKey& key) {
+  const uint64_t* words = reinterpret_cast<const uint64_t*>(&key);
+  uint64_t hash = 0x9E3779B97F4A7C15ull;
+  for (size_t i = 0; i < sizeof(PipelineKey) / sizeof(uint64_t); ++i) {
+    hash = (hash ^ words[i]) * 0xC2B2AE3D27D4EB4Full;
+  }
+  hash ^= hash >> 33;
+  return uint32_t(hash & (kPipelineLookupSlots - 1));
+}
+
 thread_local bool t_worker = false;
 
 std::vector<uint8_t> ReadFile(const std::filesystem::path& path) {
@@ -780,6 +810,7 @@ void Work(std::stop_token stop) {
       // Another thread may have stored one meanwhile: keep that, as Insert does.
       if (pipeline && !lib.linked.HasOptimized(key)) {
         lib.linked.AddOptimized(key, pipeline);
+        g_optimized_epoch.fetch_add(1, std::memory_order_release);
       } else {
         duplicate = pipeline;
       }
@@ -1002,7 +1033,7 @@ void Initialize(uint64_t converter_id, const std::filesystem::path& cache_root,
   }
 }
 
-VkPipeline Get(const PipelineKey& key, bool wait, bool& pending, bool& dynamic) {
+VkPipeline GetSlow(const PipelineKey& key, bool wait, bool& pending, bool& dynamic) {
   pending = false;
   dynamic = false;
   if (lib.enabled) {
@@ -1069,6 +1100,29 @@ VkPipeline Get(const PipelineKey& key, bool wait, bool& pending, bool& dynamic) 
   g.sync_ns += NsSince(start);
   ++g.sync_count;
   return pipeline;
+}
+
+VkPipeline Get(const PipelineKey& key, bool wait, bool& pending, bool& dynamic) {
+  pending = false;
+  dynamic = false;
+  if (lib.enabled) {
+    const uint64_t epoch = g_optimized_epoch.load(std::memory_order_acquire);
+    PipelineLookupEntry& entry = ThreadLookupCache().entries[LookupSlot(key)];
+    if (entry.valid && entry.epoch == epoch && BytesEqual()(entry.key, key)) {
+      dynamic = entry.dynamic;
+      return entry.pipeline;
+    }
+    const VkPipeline pipeline = GetSlow(key, wait, pending, dynamic);
+    if (pipeline && !pending) {
+      std::memcpy(&entry.key, &key, sizeof(key));
+      entry.pipeline = pipeline;
+      entry.epoch = epoch;
+      entry.dynamic = dynamic;
+      entry.valid = true;
+    }
+    return pipeline;
+  }
+  return GetSlow(key, wait, pending, dynamic);
 }
 
 void TakeSyncStats(uint64_t& count, uint64_t& ns) {

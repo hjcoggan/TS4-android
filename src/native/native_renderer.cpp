@@ -448,6 +448,18 @@ struct State {
   // name no target the renderer knows.
   RenderTarget* last_depth = nullptr;
   VkPipeline bound_pipeline = VK_NULL_HANDLE;
+  // The vertex and index buffers bound in the current command buffer, so
+  // draws rebinding the same ranges skip redundant command buffer commands.
+  struct BoundVertexBuffer {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceSize offset = 0;
+    uint32_t stride = 0;
+    bool dynamic = false;
+  };
+  BoundVertexBuffer bound_vertex_buffers[16];
+  VkBuffer bound_index_buffer = VK_NULL_HANDLE;
+  VkDeviceSize bound_index_offset = 0;
+  VkIndexType bound_index_type = VK_INDEX_TYPE_UINT16;
   // The bound pipeline takes strides, culling and depth/stencil as dynamic
   // state (the library path), and the values last set while one was bound.
   bool bound_dynamic = false;
@@ -510,7 +522,7 @@ struct State {
     std::chrono::steady_clock::time_point last_present;
     uint64_t pending = 0;
     uint32_t render_targets = 0;
-    uint64_t renderer_ns = 0;    // in the hooks below, fence waits included
+    uint64_t renderer_ticks = 0;  // in the hooks below, fence waits included
     uint64_t fence_wait_ns = 0;  // waiting for the GPU to free a frame slot
     uint32_t readbacks_queued = 0;
     uint64_t readback_queue_ns = 0;    // buffer allocation and copy commands
@@ -683,10 +695,36 @@ uint64_t NsSince(std::chrono::steady_clock::time_point start) {
                       .count());
 }
 
-// Adds the time a hook spends to the frame's renderer time.
+// Adds the time a hook spends to the frame's renderer time. The virtual
+// counter is a register read; steady_clock was a vDSO call per hook.
+inline uint64_t FastCounterTicks() {
+#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+  uint64_t value;
+  __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(value));
+  return value;
+#else
+  return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch())
+                      .count());
+#endif
+}
+
+inline double CounterTicksToMs(uint64_t ticks) {
+#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+  static const uint64_t frequency = [] {
+    uint64_t value;
+    __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(value));
+    return value ? value : 1;
+  }();
+  return double(ticks) * 1000.0 / double(frequency);
+#else
+  return double(ticks) / 1e6;
+#endif
+}
+
 struct HookTimer {
-  std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
-  ~HookTimer() { g.hitch.renderer_ns += NsSince(start); }
+  uint64_t start = FastCounterTicks();
+  ~HookTimer() { g.hitch.renderer_ticks += FastCounterTicks() - start; }
 };
 
 bool Tracing() {
@@ -1117,6 +1155,10 @@ void OpenCommandBuffers(FrameSlot& slot) {
   BindDescriptorHeaps(slot.main_cb);
   g.last_push = {};
   g.bound_pipeline = VK_NULL_HANDLE;
+  for (State::BoundVertexBuffer& bound : g.bound_vertex_buffers) {
+    bound = {};
+  }
+  g.bound_index_buffer = VK_NULL_HANDLE;
   g.dynamic_set = false;
   g.core_dynamic.Reset();
 }
@@ -1791,8 +1833,16 @@ void SetLibraryDynamicState(VkCommandBuffer cb, const parts::DynamicState& state
 }
 
 // Binds a vertex buffer; with a library-path pipeline bound its stride is
-// dynamic state, given here.
+// dynamic state, given here. Rebinding the same range is skipped.
 void BindVertexBuffer(uint32_t binding, VkBuffer buffer, VkDeviceSize offset, uint32_t stride) {
+  if (binding < std::size(g.bound_vertex_buffers)) {
+    State::BoundVertexBuffer& bound = g.bound_vertex_buffers[binding];
+    if (bound.buffer == buffer && bound.offset == offset &&
+        bound.dynamic == g.bound_dynamic &&
+        (!g.bound_dynamic || bound.stride == stride)) {
+      return;
+    }
+  }
   const auto& dfn = *g_vk.dfn;
   if (g.bound_dynamic) {
     const VkDeviceSize vk_stride = stride;
@@ -1801,6 +1851,21 @@ void BindVertexBuffer(uint32_t binding, VkBuffer buffer, VkDeviceSize offset, ui
   } else {
     dfn.vkCmdBindVertexBuffers(g.slot->main_cb, binding, 1, &buffer, &offset);
   }
+  if (binding < std::size(g.bound_vertex_buffers)) {
+    g.bound_vertex_buffers[binding] = {buffer, offset, stride, g.bound_dynamic};
+  }
+}
+
+void BindIndexBuffer(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize offset,
+                     VkIndexType type) {
+  if (g.bound_index_buffer == buffer && g.bound_index_offset == offset &&
+      g.bound_index_type == type) {
+    return;
+  }
+  g_vk.dfn->vkCmdBindIndexBuffer(cb, buffer, offset, type);
+  g.bound_index_buffer = buffer;
+  g.bound_index_offset = offset;
+  g.bound_index_type = type;
 }
 
 // Vertex, pixel and shared constants for a draw; false if the ring is full.
@@ -3136,7 +3201,7 @@ void OnDrawVertices(const uint8_t* base, uint32_t device, uint32_t primitive,
     }
     const uint32_t written = RebaseIndices(source_indices.data(), index_count, index32, quads, 0,
                                            reinterpret_cast<uint32_t*>(upload.data));
-    dfn.vkCmdBindIndexBuffer(cb, upload.buffer, upload.offset, VK_INDEX_TYPE_UINT32);
+    BindIndexBuffer(cb, upload.buffer, upload.offset, VK_INDEX_TYPE_UINT32);
     dfn.vkCmdDrawIndexed(cb, written, 1, 0, base_vertex, 0);
   } else if (quads) {
     const uint32_t quad_count = vertex_count / 4;
@@ -3146,7 +3211,7 @@ void OnDrawVertices(const uint8_t* base, uint32_t device, uint32_t primitive,
       return;
     }
     QuadListIndices(vertex_count, reinterpret_cast<uint32_t*>(index_upload.data));
-    dfn.vkCmdBindIndexBuffer(cb, index_upload.buffer, index_upload.offset, VK_INDEX_TYPE_UINT32);
+    BindIndexBuffer(cb, index_upload.buffer, index_upload.offset, VK_INDEX_TYPE_UINT32);
     dfn.vkCmdDrawIndexed(cb, quad_count * 6, 1, 0, 0, 0);
   } else {
     dfn.vkCmdDraw(cb, vertex_count, 1, 0, 0);
@@ -3219,7 +3284,7 @@ void OnDrawNonIndexed(const uint8_t* base, uint32_t device, uint32_t primitive,
       return;
     }
     QuadListIndices(vertex_count, reinterpret_cast<uint32_t*>(index_upload.data));
-    dfn.vkCmdBindIndexBuffer(cb, index_upload.buffer, index_upload.offset, VK_INDEX_TYPE_UINT32);
+    BindIndexBuffer(cb, index_upload.buffer, index_upload.offset, VK_INDEX_TYPE_UINT32);
     dfn.vkCmdDrawIndexed(cb, index_count, 1, 0, 0, 0);
   } else {
     dfn.vkCmdDraw(cb, vertex_count, 1, 0, 0);
@@ -3290,8 +3355,7 @@ void OnDrawIndexed(const uint8_t* base, uint32_t device, uint32_t primitive,
   }
   const VkCommandBuffer cb = g.slot->main_cb;
   const auto& dfn = *g_vk.dfn;
-  dfn.vkCmdBindIndexBuffer(cb, indices.region.buffer, indices.region.offset,
-                           VK_INDEX_TYPE_UINT32);
+  BindIndexBuffer(cb, indices.region.buffer, indices.region.offset, VK_INDEX_TYPE_UINT32);
   dfn.vkCmdDrawIndexed(cb, indices.count, 1, 0, 0, 0);
   ++g.stats.drawn_indexed;
   SubmitDrawAndWait(d3d, *layout, strides);
@@ -3372,6 +3436,7 @@ void LogHitch() {
   textures::TakeUploadStats(tex);
   const uint64_t geometry_bytes = geometry::TakeUploadBytes();
   g.render_thread_pipelines += pipelines_compiled;
+  const double renderer_ms = CounterTicksToMs(g.hitch.renderer_ticks);
   if (g.frame > 60 && ms > kHitchMs) {
     // renderer = time in the hooks (the rest of the frame is the game and
     // the emulator); fence = of that, waiting for the GPU.
@@ -3383,7 +3448,7 @@ void LogHitch() {
                 "{:.1f} ms (waiting {:.1f}), reading on any thread {:.1f} ms (write-watch "
                 "{:.1f}, hash {:.1f}); geometry {:.2f} MB; new render targets {}; readbacks "
                 "queued {} ({:.1f} ms), delivered {} ({:.2f} MB, {:.1f} ms)",
-                g.frame, ms, g.hitch.renderer_ns / 1e6, g.hitch.fence_wait_ns / 1e6,
+                g.frame, ms, renderer_ms, g.hitch.fence_wait_ns / 1e6,
                 pipelines_compiled, pipeline_ns / 1e6, pipeline_waits, pipeline_wait_ns / 1e6,
                 modules_created, module_ns / 1e6,
                 g.hitch.pending, tex.count,
@@ -3393,7 +3458,7 @@ void LogHitch() {
                 g.hitch.readbacks_delivered, g.hitch.readback_bytes / 1048576.0,
                 g.hitch.readback_deliver_ns / 1e6);
   }
-  GpuTimerFrameSubmitted(uint32_t(g.frame % kFramesInFlight), g.hitch.renderer_ns / 1e6);
+  GpuTimerFrameSubmitted(uint32_t(g.frame % kFramesInFlight), renderer_ms);
   g.hitch.readbacks_queued = 0;
   g.hitch.readback_queue_ns = 0;
   g.hitch.readbacks_delivered = 0;
@@ -3404,7 +3469,7 @@ void LogHitch() {
   static uint64_t window_frames = 0;
   static std::chrono::steady_clock::time_point window_start = now;
   static double window_renderer_ms = 0.0;
-  window_renderer_ms += g.hitch.renderer_ns / 1e6;
+  window_renderer_ms += renderer_ms;
   ++window_frames;
   const double window_s = std::chrono::duration<double>(now - window_start).count();
   if (window_s >= 5.0) {
@@ -3420,7 +3485,7 @@ void LogHitch() {
   g.hitch.readback_deliver_ns = 0;
   g.hitch.pending = 0;
   g.hitch.render_targets = 0;
-  g.hitch.renderer_ns = 0;
+  g.hitch.renderer_ticks = 0;
   g.hitch.fence_wait_ns = 0;
 }
 

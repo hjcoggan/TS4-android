@@ -78,7 +78,9 @@ inline void FinishPendingVertices(Module module, const uint8_t* base) {
 #define TS4_D3D_CALL(address)                                                   \
   do {                                                                          \
     if (sink.call_entry) sink.call_entry(module, fn, base, uint32_t(ctx.lr));   \
-    TS4_D3D_IMP(address)(ctx, base);                                            \
+    if (!sink.skip_original || !sink.skip_original(fn)) {                       \
+      TS4_D3D_IMP(address)(ctx, base);                                            \
+    }                                                                             \
     if (sink.call_exit) sink.call_exit(module, fn, base);                       \
   } while (0)
 #define TS4_D3D_END }
