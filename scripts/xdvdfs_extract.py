@@ -46,28 +46,44 @@ class Xdvdfs:
         self.path = path
         self.size = os.path.getsize(path)
         self.partition = None
-        with open(path, "rb") as f:
+        self._f = open(path, "rb")
+        self._buf = bytearray(CHUNK)
+        self._view = memoryview(self._buf)
+        try:
             header = bytearray(SECTOR)
             for partition in PARTITION_OFFSETS:
                 if partition + VOLUME_DESCRIPTOR + SECTOR > self.size:
                     continue
-                f.seek(partition + VOLUME_DESCRIPTOR)
-                if f.readinto(header) != SECTOR:
+                self._f.seek(partition + VOLUME_DESCRIPTOR)
+                if self._f.readinto(header) != SECTOR:
                     continue
                 if header[:len(MAGIC)] == MAGIC and header[SECTOR - len(MAGIC):] == MAGIC:
                     self.partition = partition
                     self.root_sector = int.from_bytes(header[20:24], "little")
                     self.root_size = int.from_bytes(header[24:28], "little")
                     break
-        if self.partition is None:
-            raise BadImage("no XDVDFS volume descriptor at any known partition offset")
+            if self.partition is None:
+                raise BadImage("no XDVDFS volume descriptor at any known partition offset")
+        except Exception:
+            self._f.close()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+    def close(self):
+        if self._f is not None:
+            self._f.close()
+            self._f = None
 
     def _read(self, offset, count):
         if offset < 0 or count < 0 or offset + count > self.size:
             raise BadImage("read outside the disc image")
-        with open(self.path, "rb") as f:
-            f.seek(offset)
-            data = f.read(count)
+        self._f.seek(offset)
+        data = self._f.read(count)
         if len(data) != count:
             raise BadImage("the disc image is truncated")
         return data
@@ -126,17 +142,18 @@ class Xdvdfs:
                 pending.append(left * 4)
 
     def copy_to(self, entry, sink, digest):
-        """Reads one file, passing each block to sink and hashing it."""
-        with open(self.path, "rb") as f:
-            f.seek(entry["offset"])
-            remaining = entry["size"]
-            while remaining > 0:
-                block = f.read(min(CHUNK, remaining))
-                if not block:
-                    raise BadImage("the disc image is truncated: " + entry["path"])
-                digest.update(block)
-                sink(block)
-                remaining -= len(block)
+        """Reads one file using the shared image handle and reusable buffer."""
+        self._f.seek(entry["offset"])
+        remaining = entry["size"]
+        while remaining > 0:
+            want = min(CHUNK, remaining)
+            got = self._f.readinto(self._view[:want])
+            if not got:
+                raise BadImage("the disc image is truncated: " + entry["path"])
+            chunk = self._view[:got]
+            digest.update(chunk)
+            sink(chunk)
+            remaining -= got
 
 
 def read_manifest(path):
@@ -151,7 +168,11 @@ def read_manifest(path):
             parts = line.split("\t")
             if parts[0] == "manifest_version" and len(parts) == 2 and version is None:
                 version = parts[1]
-            elif len(parts) == 3 and len(parts[0]) == 64 and parts[1].isdigit() and parts[2]:
+            elif (len(parts) == 3 and len(parts[0]) == 64
+                    and all(c in "0123456789abcdefABCDEF" for c in parts[0])
+                    and parts[1].isascii() and parts[1].isdigit() and parts[2]):
+                # isascii(): str.isdigit() also accepts Unicode digits (e.g. '²')
+                # that int() then rejects with ValueError, not BadImage.
                 files[parts[2].lower()] = (parts[0].lower(), int(parts[1]), parts[2])
             else:
                 raise BadImage("malformed manifest line: " + line)
@@ -161,14 +182,8 @@ def read_manifest(path):
 
 
 def sha256_file(path):
-    digest = hashlib.sha256()
     with open(path, "rb") as f:
-        while True:
-            block = f.read(CHUNK)
-            if not block:
-                break
-            digest.update(block)
-    return digest.hexdigest()
+        return hashlib.file_digest(f, "sha256").hexdigest()
 
 
 def matches(path, expected_sha, expected_size):
@@ -208,65 +223,63 @@ def safe_join(root, relative):
 
 
 def cmd_list(image_path, _args):
-    image = Xdvdfs(image_path)
-    listed = image.files()
-    print("# partition 0x%X" % image.partition)
-    total = 0
-    for entry in listed:
-        total += entry["size"]
-        print("%d\t%s" % (entry["size"], entry["path"]))
-    print("# %d files, %d bytes" % (len(listed), total))
+    with Xdvdfs(image_path) as image:
+        listed = image.files()
+        print("# partition 0x%X" % image.partition)
+        total = 0
+        for entry in listed:
+            total += entry["size"]
+            print("%d\t%s" % (entry["size"], entry["path"]))
+        print("# %d files, %d bytes" % (len(listed), total))
     return 0
 
 
 def cmd_extract(image_path, args):
     dest = args[0]
     manifest_path = args[1] if len(args) > 1 else None
-    image = Xdvdfs(image_path)
-    manifest = None
-    if manifest_path:
-        _, manifest = read_manifest(manifest_path)
-        listed = compare_sets(image, manifest)
-    else:
-        listed = image.files()
+    with Xdvdfs(image_path) as image:
+        manifest = None
+        if manifest_path:
+            _, manifest = read_manifest(manifest_path)
+            listed = compare_sets(image, manifest)
+        else:
+            listed = image.files()
 
-    os.makedirs(dest, exist_ok=True)
-    total_bytes = sum(entry["size"] for entry in listed)
-    done_bytes = 0
-    written = resumed = 0
-    started = time.time()
-    for index, entry in enumerate(listed, 1):
-        target = safe_join(dest, entry["path"])
-        expected = manifest[entry["path"].lower()] if manifest else None
-        if expected and os.path.exists(target) and matches(target, expected[0], expected[1]):
-            resumed += 1
+        os.makedirs(dest, exist_ok=True)
+        total_bytes = sum(entry["size"] for entry in listed)
+        done_bytes = 0
+        written = resumed = 0
+        started = time.time()
+        for index, entry in enumerate(listed, 1):
+            target = safe_join(dest, entry["path"])
+            expected = manifest[entry["path"].lower()] if manifest else None
+            if expected and os.path.exists(target) and matches(target, expected[0], expected[1]):
+                resumed += 1
+                done_bytes += entry["size"]
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            temp = target + ".tmp"
+            digest = hashlib.sha256()
+            try:
+                with open(temp, "wb") as out:
+                    image.copy_to(entry, out.write, digest)
+                actual = digest.hexdigest()
+                if expected and (actual != expected[0] or os.path.getsize(temp) != expected[1]):
+                    raise BadImage("hash mismatch for %s: got %s, expected %s"
+                                   % (entry["path"], actual, expected[0]))
+                os.replace(temp, target)
+            finally:
+                if os.path.exists(temp):
+                    os.unlink(temp)
+            written += 1
             done_bytes += entry["size"]
-            continue
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        temp = target + ".tmp"
-        digest = hashlib.sha256()
-        try:
-            with open(temp, "wb") as out:
-                image.copy_to(entry, out.write, digest)
-                out.flush()
-                os.fsync(out.fileno())
-            actual = digest.hexdigest()
-            if expected and (actual != expected[0] or os.path.getsize(temp) != expected[1]):
-                raise BadImage("hash mismatch for %s: got %s, expected %s"
-                               % (entry["path"], actual, expected[0]))
-            os.replace(temp, target)
-        finally:
-            if os.path.exists(temp):
-                os.unlink(temp)
-        written += 1
-        done_bytes += entry["size"]
-        if index % 20 == 0 or index == len(listed):
-            elapsed = max(time.time() - started, 0.001)
-            print("  %d/%d files, %.2f/%.2f GiB, %.0f MiB/s"
-                  % (index, len(listed), done_bytes / 2**30, total_bytes / 2**30,
-                     done_bytes / 2**20 / elapsed), file=sys.stderr, flush=True)
-    print("extracted %d file(s) (%d already present) to %s in %.1fs"
-          % (written, resumed, dest, time.time() - started), file=sys.stderr)
+            if index % 20 == 0 or index == len(listed):
+                elapsed = max(time.time() - started, 0.001)
+                print("  %d/%d files, %.2f/%.2f GiB, %.0f MiB/s"
+                      % (index, len(listed), done_bytes / 2**30, total_bytes / 2**30,
+                         done_bytes / 2**20 / elapsed), file=sys.stderr, flush=True)
+        print("extracted %d file(s) (%d already present) to %s in %.1fs"
+              % (written, resumed, dest, time.time() - started), file=sys.stderr)
     return 0
 
 
@@ -335,6 +348,9 @@ def main(argv):
     except BadImage as error:
         print("error: %s" % error, file=sys.stderr)
         return 3
+    except UnicodeDecodeError as error:
+        print("error: manifest is not valid UTF-8: %s" % error, file=sys.stderr)
+        return 2
     except OSError as error:
         print("error: %s" % error, file=sys.stderr)
         return 4

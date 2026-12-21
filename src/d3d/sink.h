@@ -83,6 +83,10 @@ struct Sink {
                          bool is_pixel_shader);
   // The XDK's shader register functions, on every shader object.
   void (*shader_registered)(Module, const uint8_t* base, uint32_t object, bool is_pixel_shader);
+  // Whether the native renderer can skip calling the original function: a
+  // draw whose only guest-Xenos effect is its command packet (the native
+  // renderer draws from the guest D3D state mirror instead). Null: run all.
+  bool (*skip_original)(Fn fn);
   // Around every hooked original (census only): the hook and its guest caller (lr), so draw
   // packets written to the ring between hooked calls can be attributed to the game code
   // that wrote them (census.h).

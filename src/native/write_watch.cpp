@@ -36,6 +36,13 @@ void PageStamps::Stamp(uint32_t address, uint32_t length, uint32_t epoch) {
            !stamp.compare_exchange_weak(current, epoch, std::memory_order_release)) {
     }
   }
+  for (uint32_t chunk = first >> kChunkShift; chunk <= (last >> kChunkShift); ++chunk) {
+    std::atomic_ref<uint32_t> stamp(chunk_stamps_[chunk]);
+    uint32_t current = stamp.load(std::memory_order_relaxed);
+    while (current < epoch &&
+           !stamp.compare_exchange_weak(current, epoch, std::memory_order_release)) {
+    }
+  }
 }
 
 bool PageStamps::WrittenAfter(uint32_t address, uint32_t length, uint32_t token) const {
@@ -43,9 +50,35 @@ bool PageStamps::WrittenAfter(uint32_t address, uint32_t length, uint32_t token)
   if (!PageRange(address, length, first, last)) {
     return true;
   }
-  for (uint32_t page = first; page <= last; ++page) {
-    if (std::atomic_ref<uint32_t>(const_cast<uint32_t&>(stamps_[page]))
+  auto page_written = [this, token](uint32_t page) {
+    return std::atomic_ref<uint32_t>(const_cast<uint32_t&>(stamps_[page]))
+               .load(std::memory_order_acquire) > token;
+  };
+  const uint32_t first_chunk = first >> kChunkShift;
+  const uint32_t last_chunk = last >> kChunkShift;
+  if (first_chunk == last_chunk) {
+    for (uint32_t page = first; page <= last; ++page) {
+      if (page_written(page)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  const uint32_t first_chunk_end = (first_chunk + 1) << kChunkShift;
+  for (uint32_t page = first; page < first_chunk_end; ++page) {
+    if (page_written(page)) {
+      return true;
+    }
+  }
+  for (uint32_t chunk = first_chunk + 1; chunk < last_chunk; ++chunk) {
+    if (std::atomic_ref<uint32_t>(const_cast<uint32_t&>(chunk_stamps_[chunk]))
             .load(std::memory_order_acquire) > token) {
+      return true;
+    }
+  }
+  const uint32_t last_chunk_start = last_chunk << kChunkShift;
+  for (uint32_t page = last_chunk_start; page <= last; ++page) {
+    if (page_written(page)) {
       return true;
     }
   }

@@ -41,6 +41,9 @@ struct State {
   std::mutex mutex;
   std::unordered_map<uint32_t, uint64_t> hash_by_object;
   uint32_t unknown_hashes = 0;
+  // Bumped whenever hash_by_object or live changes, invalidating the render
+  // thread's lookup cache below.
+  std::atomic<uint64_t> lookup_epoch{1};
   // Shaders converted in the session (AddLive), under mutex; never removed,
   // so pointers to them stay valid.
   struct Live {
@@ -134,6 +137,7 @@ bool OnShaderCreated(const uint8_t* container, uint32_t guest_object, bool is_pi
   const ShaderPackEntry* entry = FindEntry(hash);
   std::lock_guard lock(g.mutex);
   g.hash_by_object[guest_object] = hash;
+  g.lookup_epoch.fetch_add(1, std::memory_order_release);
   if (entry) {
     NativeShader& shader = g.shaders[entry - g.pack.entries.data()];
     shader.is_pixel_shader = is_pixel_shader;
@@ -152,24 +156,63 @@ bool OnShaderCreated(const uint8_t* container, uint32_t guest_object, bool is_pi
   return entry != nullptr;
 }
 
+// Render-thread direct-mapped cache over hash_by_object / shader pack entries.
+// Shader objects are stable during gameplay; epoch invalidates on any change.
+struct ObjectCacheEntry {
+  uint32_t object = 0;
+  uint64_t epoch = 0;
+  uint64_t hash = 0;
+  const NativeShader* shader = nullptr;
+};
+struct ObjectCache {
+  ObjectCacheEntry entries[256];
+};
+ObjectCache& ThreadObjectCache() {
+  thread_local ObjectCache cache;
+  return cache;
+}
+inline ObjectCacheEntry& CacheSlot(ObjectCache& cache, uint32_t guest_object) {
+  return cache.entries[(guest_object >> 4) & 255];
+}
+
 const NativeShader* Find(uint32_t guest_object) {
+  const uint64_t epoch = g.lookup_epoch.load(std::memory_order_acquire);
+  ObjectCacheEntry& cached = CacheSlot(ThreadObjectCache(), guest_object);
+  if (cached.object == guest_object && cached.epoch == epoch) {
+    return cached.shader;
+  }
+  const NativeShader* result = nullptr;
+  uint64_t hash = 0;
   const ShaderPackEntry* entry;
   {
     std::lock_guard lock(g.mutex);
     const auto it = g.hash_by_object.find(guest_object);
-    if (it == g.hash_by_object.end()) {
-      return nullptr;
-    }
-    entry = FindEntry(it->second);
-    if (!entry) {
-      const auto live = g.live.find(it->second);
-      return live != g.live.end() && live->second->published ? &live->second->shader : nullptr;
+    if (it != g.hash_by_object.end()) {
+      hash = it->second;
+      entry = FindEntry(hash);
+      if (!entry) {
+        const auto live = g.live.find(hash);
+        if (live != g.live.end() && live->second->published) {
+          result = &live->second->shader;
+        }
+      }
+    } else {
+      entry = nullptr;
     }
   }
-  NativeShader& shader = g.shaders[entry - g.pack.entries.data()];
-  // Only the render thread asks, so only it writes shader.module.
-  shader.module = ModuleAt(entry);
-  return shader.module ? &shader : nullptr;
+  if (!result && hash && entry) {
+    NativeShader& shader = g.shaders[entry - g.pack.entries.data()];
+    // Only the render thread asks, so only it writes shader.module.
+    shader.module = ModuleAt(entry);
+    if (shader.module) {
+      result = &shader;
+    }
+  }
+  cached.object = guest_object;
+  cached.epoch = epoch;
+  cached.hash = hash;
+  cached.shader = result;
+  return result;
 }
 
 VkShaderModule Module(uint64_t hash) {
@@ -248,6 +291,7 @@ uint64_t AddLive(const ShaderPack& pack, const uint8_t* container, size_t size,
   }
   std::lock_guard lock(g.mutex);
   g.live.emplace(entry.hash, std::move(live));
+  g.lookup_epoch.fetch_add(1, std::memory_order_release);
   return entry.hash;
 }
 
@@ -255,10 +299,16 @@ void Publish(uint64_t hash) {
   std::lock_guard lock(g.mutex);
   if (const auto it = g.live.find(hash); it != g.live.end()) {
     it->second->published = true;
+    g.lookup_epoch.fetch_add(1, std::memory_order_release);
   }
 }
 
 uint64_t Hash(uint32_t guest_object) {
+  const uint64_t epoch = g.lookup_epoch.load(std::memory_order_acquire);
+  const ObjectCacheEntry& cached = CacheSlot(ThreadObjectCache(), guest_object);
+  if (cached.object == guest_object && cached.epoch == epoch) {
+    return cached.hash;
+  }
   std::lock_guard lock(g.mutex);
   const auto it = g.hash_by_object.find(guest_object);
   return it != g.hash_by_object.end() ? it->second : 0;

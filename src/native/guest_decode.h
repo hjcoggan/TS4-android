@@ -6,20 +6,39 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <vector>
+
+#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+#include <arm_neon.h>
+#endif
 
 #include <rex/ui/vulkan/api.h>
 
 namespace topspin4::native::guest {
 
 inline uint32_t LoadBE32(const uint8_t* p) {
+#if defined(__clang__) || defined(__GNUC__)
+  uint32_t v;
+  std::memcpy(&v, p, sizeof(v));
+  return __builtin_bswap32(v);
+#else
   return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
+#endif
 }
 
-inline uint16_t LoadBE16(const uint8_t* p) { return uint16_t(p[0] << 8 | p[1]); }
+inline uint16_t LoadBE16(const uint8_t* p) {
+#if defined(__clang__) || defined(__GNUC__)
+  uint16_t v;
+  std::memcpy(&v, p, sizeof(v));
+  return __builtin_bswap16(v);
+#else
+  return uint16_t(p[0] << 8 | p[1]);
+#endif
+}
 
 inline float LoadBEFloat(const uint8_t* p) {
   const uint32_t bits = LoadBE32(p);
@@ -29,13 +48,36 @@ inline float LoadBEFloat(const uint8_t* p) {
 }
 
 inline uint32_t ByteSwap32(uint32_t v) {
+#if defined(__clang__) || defined(__GNUC__)
+  return __builtin_bswap32(v);
+#else
   return (v >> 24) | ((v >> 8) & 0xFF00) | ((v << 8) & 0xFF0000) | (v << 24);
+#endif
 }
 
-inline void SwapCopy32(uint32_t* dst, const uint8_t* src, size_t dwords) {
+inline void SwapCopy32(uint32_t* __restrict dst, const uint8_t* __restrict src, size_t dwords) {
+#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+  size_t i = 0;
+  for (; i + 4 <= dwords; i += 4) {
+    const uint8x16_t v = vrev32q_u8(vld1q_u8(src + i * 4));
+    vst1q_u8(reinterpret_cast<uint8_t*>(dst + i), v);
+  }
+  for (; i < dwords; ++i) {
+    uint32_t v;
+    std::memcpy(&v, src + i * 4, sizeof(v));
+    dst[i] = __builtin_bswap32(v);
+  }
+#elif defined(__clang__) || defined(__GNUC__)
+  for (size_t i = 0; i < dwords; ++i) {
+    uint32_t v;
+    std::memcpy(&v, src + i * 4, sizeof(v));
+    dst[i] = __builtin_bswap32(v);
+  }
+#else
   for (size_t i = 0; i < dwords; ++i) {
     dst[i] = LoadBE32(src + i * 4);
   }
+#endif
 }
 
 // Objects (index buffers, texture objects) hold CPU addresses; the GPU sees
@@ -59,12 +101,24 @@ constexpr MirrorGroup kMirrorGroups[] = {
     {0x2280, 0x2964, 21}, {0x2300, 0x29B8, 38}, {0x2380, 0x2A50, 8},
 };
 
-// Device offset of a mirrored register, or 0 when the device keeps no copy.
-constexpr uint32_t MirrorOffset(uint32_t reg) {
+constexpr uint32_t kMirrorFirst = 0x2000;
+constexpr uint32_t kMirrorLast = 0x2388;
+constexpr std::array<uint16_t, kMirrorLast - kMirrorFirst> MakeMirrorOffsets() {
+  std::array<uint16_t, kMirrorLast - kMirrorFirst> offsets{};
   for (const MirrorGroup& group : kMirrorGroups) {
-    if (reg >= group.first && reg < group.first + group.count) {
-      return group.offset + (reg - group.first) * 4;
+    for (uint32_t i = 0; i < group.count; ++i) {
+      offsets[group.first + i - kMirrorFirst] = uint16_t(group.offset + i * 4);
     }
+  }
+  return offsets;
+}
+inline constexpr std::array<uint16_t, kMirrorLast - kMirrorFirst> kMirrorOffsets =
+    MakeMirrorOffsets();
+
+// Device offset of a mirrored register, or 0 when the device keeps no copy.
+inline uint32_t MirrorOffset(uint32_t reg) {
+  if (reg >= kMirrorFirst && reg < kMirrorLast) {
+    return kMirrorOffsets[reg - kMirrorFirst];
   }
   return 0;
 }

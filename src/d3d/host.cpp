@@ -198,6 +198,22 @@ void DrawVertices(Module, const uint8_t* base, uint32_t device, uint32_t primiti
                          index_count, index32, base_vertex);
 }
 
+bool SkipOriginal(Fn fn) {
+  if (!native::IsEnabled()) {
+    return false;
+  }
+  switch (fn) {
+    case Fn::kDrawIndexedVertices:
+    case Fn::kDrawVertices:
+    case Fn::kDrawVerticesFromZero:
+    case Fn::kSetShaderConstantsFromBuffer:
+    case Fn::kMirrorCommit:
+      return true;
+    default:
+      return false;
+  }
+}
+
 }  // namespace
 
 void InstallHost(const std::filesystem::path& cache_root) {
@@ -224,6 +240,7 @@ void InstallHost(const std::filesystem::path& cache_root) {
   sink.constants_from_buffer = &ConstantsFromBuffer;
   sink.draw_non_indexed = &DrawNonIndexed;
   sink.draw_vertices = &DrawVertices;
+  sink.skip_original = &SkipOriginal;
 }
 
 void OnSessionEnd() {
