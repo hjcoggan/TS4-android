@@ -168,7 +168,11 @@ def read_manifest(path):
             parts = line.split("\t")
             if parts[0] == "manifest_version" and len(parts) == 2 and version is None:
                 version = parts[1]
-            elif len(parts) == 3 and len(parts[0]) == 64 and parts[1].isdigit() and parts[2]:
+            elif (len(parts) == 3 and len(parts[0]) == 64
+                    and all(c in "0123456789abcdefABCDEF" for c in parts[0])
+                    and parts[1].isascii() and parts[1].isdigit() and parts[2]):
+                # isascii(): str.isdigit() also accepts Unicode digits (e.g. '²')
+                # that int() then rejects with ValueError, not BadImage.
                 files[parts[2].lower()] = (parts[0].lower(), int(parts[1]), parts[2])
             else:
                 raise BadImage("malformed manifest line: " + line)
@@ -344,6 +348,9 @@ def main(argv):
     except BadImage as error:
         print("error: %s" % error, file=sys.stderr)
         return 3
+    except UnicodeDecodeError as error:
+        print("error: manifest is not valid UTF-8: %s" % error, file=sys.stderr)
+        return 2
     except OSError as error:
         print("error: %s" % error, file=sys.stderr)
         return 4
